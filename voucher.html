@@ -3027,11 +3027,11 @@ function findMrzLines(rawText) {
     .toUpperCase()
     .split(/\r?\n/)
     .map(l => l.replace(/[^A-Z0-9<]/g, ''))
-    .filter(l => l.length >= 25);
+    .filter(l => l.length >= 24);
 
   const candidates = lines.filter(l => {
     const chevrons = (l.match(/</g) || []).length;
-    return chevrons >= 3 && l.length >= 28 && l.length <= 46;
+    return chevrons >= 3 && l.length >= 24 && l.length <= 60;
   });
 
   function pad44(l) { return (l + '<'.repeat(44)).slice(0, 44); }
@@ -3065,7 +3065,10 @@ function parseMrz(rawText) {
   const pair = findMrzLines(rawText);
   if (!pair) return null;
   const [line1, line2] = pair;
-  const { surname, given } = parseMrzNames(line1);
+  let l1 = line1;
+  const pi = l1.indexOf('P');
+  if (pi > 0 && pi <= 2) l1 = l1.slice(pi);
+  const { surname, given } = parseMrzNames(l1);
   const raw9 = line2.slice(0, 9);
   const passportNo = raw9.replace(/</g, '').trim();
   const sexChar = line2[20];
@@ -3075,7 +3078,7 @@ function parseMrz(rawText) {
     surname, given, fullName,
     passportNo, raw9,
     chk: line2[9],
-    nat: line2.slice(10, 13).replace(/0/g, 'O'),
+    nat: line2.slice(10, 13).replace(/[0-9]/g, d => ({ '0': 'O', '1': 'I', '5': 'S', '8': 'B', '2': 'Z', '6': 'G' }[d] || d)),
     sex: sexChar === 'M' ? 'M' : (sexChar === 'F' ? 'F' : '')
   };
 }
@@ -3113,7 +3116,7 @@ function extractViz(rawText) {
     if (!s) return false;
     const words = s.split(' ').filter(Boolean);
     if (!words.length || words.length > 4) return false;
-    return !words.some(w => JUNK_WORDS.has(w));
+    return !words.some(w => JUNK_WORDS.has(w) || w.length < 2);
   }
 
   let surname = '';
@@ -3325,9 +3328,35 @@ function normNamePart(s) {
     .replace(/[^A-Z ]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 function isNoisyTail(t) {
-  if (t.length < 2) return false;
-  if (new Set(t).size <= 3) return true;
-  return !/[AEIOUY]/.test(t);
+  // OCR turns the "<" filler into look-alike letters, typically K, C, S, L, I, E, Q, R, X
+  if (!t) return false;
+  if (t.length === 1) return /[KCSLXQ]/.test(t);
+  return new Set(t).size <= 3 && /^[KCSLIEQRXO]+$/.test(t);
+}
+
+// Several MRZ readings of the same strip disagree mostly in the trailing noise; the real name
+// is the one that keeps coming back. A reading that is just another one plus 1-2 filler-like
+// letters is counted for the shorter one.
+function voteName(list) {
+  const items = list.map(normNamePart).filter(Boolean);
+  if (!items.length) return '';
+  const counts = new Map();
+  items.forEach(x => counts.set(x, (counts.get(x) || 0) + 1));
+  const keys = [...counts.keys()];
+  const merged = new Map();
+  keys.forEach(k => {
+    let target = k;
+    keys.forEach(o => {
+      const ck = k.replace(/ /g, ''), co = o.replace(/ /g, '');
+      if (o !== k && co.length < ck.length && ck.startsWith(co) && isNoisyTail(ck.slice(co.length)) && co.length >= 3) {
+        if (co.length < target.replace(/ /g, '').length) target = o;
+      }
+    });
+    merged.set(target, (merged.get(target) || 0) + counts.get(k));
+  });
+  let best = '', bc = -1;
+  merged.forEach((c, k) => { if (c > bc || (c === bc && k.length < best.length)) { best = k; bc = c; } });
+  return best;
 }
 function namePlausibility(s) {
   const c = s.replace(/ /g, '');
@@ -3352,7 +3381,7 @@ function pickNamePart(vizRaw, mrzRaw) {
   if (cm.startsWith(cv)) {
     const tail = cm.slice(cv.length);
     if (isNoisyTail(tail)) return { v: viz, kind: 'fixed', alt: mrz };
-    return { v: viz, kind: 'warn', alt: mrz };
+    return { v: mrz, kind: 'warn', alt: viz };
   }
   if (cv.startsWith(cm)) {
     const tail = cv.slice(cm.length);
@@ -3473,29 +3502,50 @@ async function scanPassportPhoto(rowEl, file) {
     const full = drawToCanvas(bitmap, 1600);
     const worker = await getOcrWorker();
 
-    // Pass 1: MRZ strip (restricted character set; has check digits).
-    await worker.setParameters({ tessedit_char_whitelist: MRZ_WL });
-    const bottom = cropBottom(full, 0.4);
-    let mrz = parseMrz((await worker.recognize(bottom)).data.text);
-    if (!mrz) mrz = parseMrz((await worker.recognize(full)).data.text);
+    // Pass 1: MRZ strip. Read as one block on a few tight crops of the bottom of the page
+    // (a loose crop mixes in other text and often garbles the name line), then vote.
+    await worker.setParameters({ tessedit_char_whitelist: MRZ_WL, tessedit_pageseg_mode: '6' });
+    const readings = [];
+    const readCrop = async (cv) => {
+      const r = parseMrz((await worker.recognize(cv)).data.text);
+      if (r) readings.push(r);
+    };
+    for (const f of [0.16, 0.2, 0.25]) await readCrop(cropBottom(full, f));
+    if (!readings.length) {
+      await worker.setParameters({ tessedit_pageseg_mode: '3' });
+      await readCrop(cropBottom(full, 0.4));
+      if (!readings.length) await readCrop(full);
+    }
 
     // Pass 2: printed fields (plain font).
-    await worker.setParameters({ tessedit_char_whitelist: '' });
+    await worker.setParameters({ tessedit_char_whitelist: '', tessedit_pageseg_mode: '3' });
     const viz = extractViz((await worker.recognize(full)).data.text);
 
-    // Number: check digit decides; if it does not verify, retry the MRZ on an enhanced crop.
-    let numRes = resolvePassportNo(mrz && mrz.raw9, mrz && mrz.chk, mrz && mrz.nat, viz && viz.passportNo);
-    if (mrz && numRes.status !== 'verified' && numRes.status !== 'fixed') {
+    const vizNo = viz && viz.passportNo;
+    const resolveAll = () => readings.map(r => ({ r, res: resolvePassportNo(r.raw9, r.chk, r.nat, vizNo) }));
+    const okStatus = x => x.res.status === 'verified' || x.res.status === 'fixed';
+    let evald = resolveAll();
+
+    // Still nothing verified: re-read the strip after contrast enhancement.
+    if (readings.length && !evald.some(okStatus)) {
       try {
-        await worker.setParameters({ tessedit_char_whitelist: MRZ_WL });
-        const mrz2 = parseMrz((await worker.recognize(enhanceForOcr(bottom, 1.6))).data.text);
-        if (mrz2) {
-          const r2 = resolvePassportNo(mrz2.raw9, mrz2.chk, mrz2.nat, viz && viz.passportNo);
-          if (r2.status === 'verified' || r2.status === 'fixed') { numRes = r2; mrz = mrz2; }
-        }
-      } catch (_) { /* the retry is optional */ }
+        await worker.setParameters({ tessedit_char_whitelist: MRZ_WL, tessedit_pageseg_mode: '6' });
+        for (const f of [0.16, 0.2]) await readCrop(enhanceForOcr(cropBottom(full, f), 1.6));
+        evald = resolveAll();
+      } catch (_) { /* optional */ }
     }
-    await worker.setParameters({ tessedit_char_whitelist: MRZ_WL });
+    await worker.setParameters({ tessedit_char_whitelist: MRZ_WL, tessedit_pageseg_mode: '3' });
+
+    let mrz = null;
+    let numRes = resolvePassportNo('', '', '', vizNo);
+    if (readings.length) {
+      const best = evald.find(x => x.res.status === 'verified') || evald.find(okStatus) || evald[0];
+      numRes = best.res;
+      mrz = Object.assign({}, best.r, {
+        surname: voteName(readings.map(r => cleanMrzNameNoise(r.surname || ''))),
+        given: voteName(readings.map(r => cleanMrzNameNoise(r.given || '')))
+      });
+    }
 
     // Names: each part compared between the two sources.
     const mrzSur = mrz ? cleanMrzNameNoise(mrz.surname || '') : '';
@@ -4146,7 +4196,7 @@ async function buildPdf(fileBaseName) {
   return { pdf, file, fileName };
 }
 
-const BUILD_TAG = 'v2026-12-26-a';
+const BUILD_TAG = 'v2026-12-26-b';
 (function () {
   const a = document.getElementById('buildTag'); if (a) a.textContent = 'Version ' + BUILD_TAG;
 })();
