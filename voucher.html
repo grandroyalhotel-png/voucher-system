@@ -3612,7 +3612,8 @@ async function scanPassportPhoto(rowEl, file) {
                       : 'ℹ️ نام فقط از یک روش خوانده شد / Name read from one source only');
     }
     lines.push('لطفاً قبل از ثبت بررسی کنید. / Please double-check before saving.');
-    setStatus(lines.join('\n'), warn);
+    // Quiet when all is well; only a real disagreement between the two readings is shown.
+    setStatus(warn ? lines.filter(l => l.startsWith('⚠️')).join('\n') : '', warn);
   } catch (e) {
     console.error('Passport OCR failed:', e);
     setStatus('❌ خواندن عکس با مشکل مواجه شد؛ لطفاً دستی وارد کنید. / Reading the photo failed — please enter manually.', true);
@@ -4196,7 +4197,7 @@ async function buildPdf(fileBaseName) {
   return { pdf, file, fileName };
 }
 
-const BUILD_TAG = 'v2026-12-26-b';
+const BUILD_TAG = 'v2026-12-26-c';
 (function () {
   const a = document.getElementById('buildTag'); if (a) a.textContent = 'Version ' + BUILD_TAG;
 })();
