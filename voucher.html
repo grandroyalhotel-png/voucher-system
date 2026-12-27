@@ -3208,7 +3208,7 @@ const OCR_CONFUSABLE = {
   'Z': ['2'], '2': ['Z'], 'G': ['6'], '6': ['G']
 };
 const DIGIT_TO_LETTER = { '0': 'O', '1': 'I', '5': 'S', '8': 'B', '2': 'Z', '6': 'G' };
-const LETTER_TO_DIGIT = { 'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'L': '1', 'S': '5', 'B': '8', 'Z': '2', 'G': '6' };
+const LETTER_TO_DIGIT = { 'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'L': '1', 'S': '5', 'B': '8', 'Z': '2', 'G': '6', 'E': '6', 'T': '7', 'A': '4' };
 
 function confusionVariants(s, maxSubs) {
   const out = new Map([[s, 0]]);
@@ -3321,6 +3321,92 @@ function mrzMergedAgrees(vizParts, mrzParts) {
   return (hay.length - target.length) <= 10 && hay.startsWith(target.slice(0, 3));
 }
 
+// Passport number from several noisy readings: second-line readings (with their check
+// digit) and printed-field readings. The check digit picks the right candidate; without
+// one, the reading most sources agree on wins. For Iran the format is letter + 8 digits.
+function resolvePassportNoMulti(rawList, chkList, nat, vizList) {
+  const strip = x => x.replace(/</g, '');
+  const pad9 = x => (x + '<<<<<<<<<').slice(0, 9);
+  const irn = nat === 'IRN';
+  const pattern = x => /^[A-Z][0-9]{8}$/.test(strip(x));
+  const fixPattern = x => {
+    if (!irn || strip(x).length !== 9) return x;
+    return x.split('').map((c, i) => i === 0 ? (DIGIT_TO_LETTER[c] || c) : (LETTER_TO_DIGIT[c] || c)).join('');
+  };
+  const bases = [];
+  rawList.forEach(r => { if (r) bases.push({ s: fixPattern(pad9(r)), src: 'mrz' }); });
+  (vizList || []).forEach(v => {
+    const c = (v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (c.length >= 6 && c.length <= 9) bases.push({ s: fixPattern(pad9(c)), src: 'viz' });
+  });
+  if (!bases.length) return { no: '', status: 'none', alt: '' };
+
+  const chkCount = {};
+  (chkList || []).forEach(c => {
+    const d = /[0-9]/.test(c || '') ? c : LETTER_TO_DIGIT[c];
+    if (d !== undefined) chkCount[d] = (chkCount[d] || 0) + 1;
+  });
+  const chkKeys = Object.keys(chkCount).sort((a, b) => chkCount[b] - chkCount[a]);
+  const chkVal = chkKeys.length ? parseInt(chkKeys[0], 10) : null;
+
+  const support = c => bases.filter(b => levenshtein(b.s, c) <= 1).length;
+  if (chkVal !== null) {
+    const seen = new Map();
+    bases.forEach(b => {
+      for (const [v, k] of confusionVariants(b.s, 2)) {
+        if (k === 2 && !(irn && pattern(v))) continue;
+        if (!seen.has(v) || k < seen.get(v)) seen.set(v, k);
+      }
+    });
+    const passing = [];
+    seen.forEach((k, v) => { if (mrzCheckDigit(v) === chkVal) passing.push({ v, k }); });
+    const strict = irn ? passing.filter(c => pattern(c.v)) : passing.slice();
+    if (strict.length) {
+      passing.length = 0; strict.forEach(c => passing.push(c));
+      const score = c => c.k * 10 + (irn && !pattern(c.v) ? 25 : 0) - support(c.v) * 4;
+      passing.sort((a, b) => score(a) - score(b));
+      const best = passing[0];
+      return { no: strip(best.v), status: best.k === 0 ? 'verified' : 'fixed', alt: '' };
+    }
+  }
+  const counts = new Map();
+  bases.forEach(b => counts.set(b.s, (counts.get(b.s) || 0) + 1));
+  let best = '', bc = 0;
+  counts.forEach((c, v) => { if (c > bc || (c === bc && irn && pattern(v) && !pattern(best))) { best = v; bc = c; } });
+  return { no: strip(best), status: bc >= 2 ? 'agree' : (bases[0].src === 'mrz' ? 'mrz-only' : 'viz-only'), alt: '' };
+}
+
+// Finds the nationality code and the passport-number / check-digit fields in the raw second
+// lines. OCR may add or drop characters before the number, so each line is tried at a few
+// start offsets, and the nationality code (which repeats across readings) tells which offset is
+// right.
+function mrzNumberParts(raw2List) {
+  const norm3 = t => { const x = t.replace(/[0-9]/g, d => DIGIT_TO_LETTER[d] || d); return /^[TLI]RN$/.test(x) ? 'IRN' : x; };
+  const votes = {};
+  raw2List.forEach(l => {
+    for (let o = 0; o <= 3; o++) {
+      if (l.length < o + 13) continue;
+      const t = norm3(l.slice(o + 10, o + 13));
+      if (!/^[A-Z]{3}$/.test(t)) continue;
+      votes[t] = (votes[t] || 0) + (o === 0 ? 1.5 : 1);
+    }
+  });
+  const nat = Object.keys(votes).sort((a, b) => votes[b] - votes[a])[0] || '';
+  const raws = [], chks = [];
+  if (nat) raw2List.forEach(l => {
+    let best = -1, bestM = 2;
+    for (let o = 0; o <= 3; o++) {
+      if (l.length < o + 13) continue;
+      const t = norm3(l.slice(o + 10, o + 13));
+      let m = 0;
+      for (let k = 0; k < 3; k++) if (t[k] !== nat[k]) m++;
+      if (m < bestM) { bestM = m; best = o; }
+    }
+    if (best >= 0) { raws.push(l.slice(best, best + 9)); chks.push(l[best + 9]); }
+  });
+  return { nat, raws, chks };
+}
+
 function normNamePart(s) {
   return (s || '').toUpperCase()
     .split(' ')
@@ -3386,17 +3472,17 @@ function pickNamePart(vizRaw, mrzRaw, mrzSupport) {
   }
   if (cv.startsWith(cm)) {
     const tail = cv.slice(cm.length);
-    if (isNoisyTail(tail) || (mrzSupport || 0) >= 3) return { v: mrz, kind: 'fixed', alt: viz };
+    if (isNoisyTail(tail) || (mrzSupport || 0) >= 2) return { v: mrz, kind: 'fixed', alt: viz };
     if (tail.length >= 3) return { v: viz, kind: 'warn', alt: mrz };
     return { v: viz, kind: 'warn', alt: mrz };
   }
   const d = levenshtein(cv, cm);
   if (d <= Math.max(1, Math.floor(Math.max(cv.length, cm.length) / 5))) {
-    if ((mrzSupport || 0) >= 3) return { v: mrz, kind: 'fixed', alt: viz };
+    if ((mrzSupport || 0) >= 2) return { v: mrz, kind: 'fixed', alt: viz };
     return { v: viz, kind: 'warn', alt: mrz };
   }
   const pv = namePlausibility(viz), pm = namePlausibility(mrz);
-  if ((mrzSupport || 0) >= 3 && pm >= pv) return { v: mrz, kind: 'fixed', alt: viz };
+  if ((mrzSupport || 0) >= 2 && pm >= pv) return { v: mrz, kind: 'fixed', alt: viz };
   if (pm > pv) return { v: mrz, kind: 'warn', alt: viz };
   return { v: viz, kind: 'warn', alt: mrz };
 }
@@ -3487,7 +3573,7 @@ function enhanceForOcr(canvas, scale) {
 }
 
 // ---------- Locating and aligning the two MRZ lines inside a noisy OCR reading ----------
-function mrzDigitish(c) { return /[0-9OQDILSBZG]/.test(c || ''); }
+function mrzDigitish(c) { return /[0-9OQDILSBZGETA]/.test(c || ''); }
 function mrzToDigits(s) { return s.replace(/[A-Z]/g, c => LETTER_TO_DIGIT[c] || c); }
 
 // OCR sometimes drops or adds characters at the start of the second line. Try a few start
@@ -3513,18 +3599,23 @@ function parseMrzReading(raw) {
   const lines = raw.toUpperCase().split(/\r?\n/)
     .map(l => l.replace(/[^A-Z0-9<]/g, ''))
     .filter(l => l.length >= 20);
-  let l1 = '', l2 = null;
+  let l1 = '', l2 = null, partial = false, raw2 = '';
   for (const l of lines) {
     const digits = (l.match(/[0-9]/g) || []).length;
     const chev = (l.match(/</g) || []).length;
     if (chev >= 3 && digits <= 2 && /[A-Z]{3}/.test(l)) {
       if (!l1 && (/<</.test(l) || /<[KCSLEIXQR]</.test(l))) l1 = l;
-    } else if (digits >= 8 && !l2) {
+    } else if (digits >= 8 && chev >= 3 && !l2) {
+      raw2 = l;
       l2 = alignLine2(l);
+      if (!l2 && /^[A-Z0-9<]{9}[0-9A-Z][A-Z0-9]{3}/.test(l) && (l.slice(0, 10).match(/[0-9]/g) || []).length >= 5) {
+        l2 = (l + '<'.repeat(44)).slice(0, 44);
+        partial = true;
+      }
     }
   }
-  if (!l1 && !l2) return null;
-  return { l1, l2 };
+  if (!l1 && !raw2) return null;
+  return { l1, l2, partial, raw2 };
 }
 
 // Cuts the "P<IRN" header off the name line (OCR may have lost or garbled part of it) using
@@ -3615,7 +3706,16 @@ async function scanPassportPhoto(rowEl, file) {
       const r = parseMrzReading((await worker.recognize(cv)).data.text);
       if (r) readings.push(Object.assign(r, { top }));
     };
-    const enough = () => readings.filter(r => r.l1).length >= 2 && readings.some(r => r.l2);
+    // enough once the number lines and at least two agreeing name readings are in
+    const enough = () => {
+      const p = mrzNumberParts(readings.map(r => r.raw2).filter(Boolean));
+      if (!p.raws.length) return false;
+      const named = readings.filter(r => r.l1).map(r => mrzNamesFromLine1(r.l1, p.nat));
+      if (named.length < 2) return false;
+      const a = voteNameEx(named.map(n => cleanMrzNameNoise(n.surname)));
+      const b = voteNameEx(named.map(n => cleanMrzNameNoise(n.given)));
+      return a.support >= 2 && (b.support >= 2 || !b.v);
+    };
     for (const f of [0.16, 0.2, 0.25]) await readBand(1 - f, f);
     for (let top = 0.5; top <= 0.8 && !enough(); top += 0.06) await readBand(top, 0.2);
     if (!enough()) {
@@ -3623,19 +3723,12 @@ async function scanPassportPhoto(rowEl, file) {
       await readBand(0, 1, 1600);
     }
 
-    // nationality code (majority of the aligned second lines)
-    const natCount = {};
-    readings.forEach(r => {
-      if (!r.l2) return;
-      const n = r.l2.slice(10, 13).replace(/[0-9]/g, d => DIGIT_TO_LETTER[d] || d);
-      natCount[n] = (natCount[n] || 0) + 1;
-    });
-    let nat = Object.keys(natCount).sort((a, b) => natCount[b] - natCount[a])[0] || '';
-    if (/^[TL1|]RN$/.test(nat)) nat = 'IRN';
+    const parts = mrzNumberParts(readings.map(r => r.raw2).filter(Boolean));
+    const nat = parts.nat;
 
     // Pass 2: the printed fields, read from the zone just above the MRZ (plain fonts, but
     // holograms make a whole-page read unreliable), plus a whole-page read as a backup.
-    const anchor = readings.find(r => r.l1 && r.l2) || readings.find(r => r.l2) || readings[0];
+    const anchor = readings.find(r => r.l1 && r.l2) || readings.find(r => r.l2) || readings.find(r => r.l1) || readings[0];
     const mrzTop = anchor ? anchor.top : 0.62;
     const zone = cropBand(full, mrzTop - 0.36, 0.46);
     const zc = document.createElement('canvas');
@@ -3655,15 +3748,7 @@ async function scanPassportPhoto(rowEl, file) {
     await worker.setParameters({ tessedit_char_whitelist: MRZ_WL, tessedit_pageseg_mode: '3' });
 
     // Passport number: judged by its check digit.
-    const vizNo = viz && viz.passportNo;
-    let numRes = resolvePassportNo('', '', '', vizNo);
-    const evald = readings.filter(r => r.l2).map(r => ({
-      r, res: resolvePassportNo(r.l2.slice(0, 9), r.l2[9], nat, vizNo)
-    }));
-    if (evald.length) {
-      const pick = evald.find(x => x.res.status === 'verified') || evald.find(x => x.res.status === 'fixed') || evald[0];
-      numRes = pick.res;
-    }
+    const numRes = resolvePassportNoMulti(parts.raws, parts.chks, nat, vizList.map(v => v && v.passportNo));
 
     // Names from the MRZ readings (voted), then compared with the printed ones.
     const named = readings.filter(r => r.l1).map(r => mrzNamesFromLine1(r.l1, nat));
@@ -3671,7 +3756,7 @@ async function scanPassportPhoto(rowEl, file) {
     const mGiv = voteNameEx(named.map(n => cleanMrzNameNoise(n.given)));
     let sur = pickNamePart(viz && viz.surname, mSur.v, mSur.support);
     let giv = pickNamePart(viz && viz.given, mGiv.v, mGiv.support);
-    const sexVotes = readings.filter(r => r.l2).map(r => r.l2[20]);
+    const sexVotes = readings.filter(r => r.l2 && !r.partial).map(r => r.l2[20]);
     const sex = sexVotes.includes('M') && !sexVotes.includes('F') ? 'M'
       : (sexVotes.includes('F') && !sexVotes.includes('M') ? 'F' : ((viz && viz.sex) || ''));
     const fullName = [giv.v, sur.v].filter(Boolean).map(mrzTitleCase).join(' ');
@@ -4291,7 +4376,7 @@ async function buildPdf(fileBaseName) {
   return { pdf, file, fileName };
 }
 
-const BUILD_TAG = 'v2026-12-27-a';
+const BUILD_TAG = 'v2026-12-27-c';
 (function () {
   const a = document.getElementById('buildTag'); if (a) a.textContent = 'Version ' + BUILD_TAG;
 })();
